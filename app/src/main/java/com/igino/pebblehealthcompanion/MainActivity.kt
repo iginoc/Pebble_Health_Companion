@@ -5,7 +5,6 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
-import android.view.View
 import android.widget.Button
 import android.widget.TextView
 import androidx.appcompat.app.AlertDialog
@@ -25,6 +24,11 @@ class MainActivity : AppCompatActivity() {
     private val KEY_UPLOAD_START = 140
     private val KEY_DATA_KEY = 210
     private val KEY_DATA_LINE = 220
+    
+    private val KEY_DAY_DATE = 310
+    private val KEY_DAY_STEPS = 320
+    private val KEY_DAY_SLEEP = 330
+    private val KEY_DAY_DEEP = 340
 
     private lateinit var statusText: TextView
     private lateinit var stepChart: HealthChartView
@@ -38,6 +42,8 @@ class MainActivity : AppCompatActivity() {
     private val dailySleep = mutableMapOf<String, Int>()
     private val dailyDeepSleep = mutableMapOf<String, Int>()
     
+    // Set per evitare di sommare i minuti ai totali già ricevuti ufficialmente
+    private val authoritativeDays = mutableSetOf<String>()
     private var minutesSyncedInSession = 0
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -54,10 +60,9 @@ class MainActivity : AppCompatActivity() {
 
         resetButton.setOnClickListener { showResetConfirmation() }
 
-        val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        lastSavedTsEpoch = prefs.getLong("last_ts_epoch", 0L)
+        initFromPrefs()
+        updateCharts()
         
-        loadLocalData()
         statusText.setOnClickListener { sendReadySignal() }
         checkPermissions()
     }
@@ -65,72 +70,66 @@ class MainActivity : AppCompatActivity() {
     private fun showResetConfirmation() {
         AlertDialog.Builder(this)
             .setTitle("Resetta Dati")
-            .setMessage("Vuoi eliminare tutti i dati locali e riscaricare tutto dalla memoria del Pebble?")
+            .setMessage("Vuoi eliminare tutti i dati locali e riscaricare tutto?")
             .setPositiveButton("Sì, Resetta") { _, _ -> resetAndSyncAll() }
             .setNegativeButton("Annulla", null)
             .show()
     }
 
     private fun resetAndSyncAll() {
-        // 1. Pulisci memoria RAM
         dailySteps.clear()
         dailySleep.clear()
         dailyDeepSleep.clear()
+        authoritativeDays.clear()
         lastSavedTsEpoch = 0
         minutesSyncedInSession = 0
-
-        // 2. Pulisci disco (SharedPreferences)
         getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit().clear().apply()
+        updateCharts()
 
-        // 3. Aggiorna Grafici (vuoti)
-        stepChart.setData(emptyList(), emptyList())
-        sleepChart.setData(emptyList(), emptyList(), emptyList())
-
-        // 4. Forza il Pebble a ignorare il suo bookmark locale inviando 0
         if (PebbleKit.isWatchConnected(applicationContext)) {
-            PebbleKit.startAppOnPebble(applicationContext, PEBBLE_APP_UUID)
             val dict = PebbleDictionary()
-            dict.addUint32(KEY_LAST_SENT, 1) // Usiamo 1 per indicare un reset forzato
+            dict.addUint32(KEY_LAST_SENT, 1)
             PebbleKit.sendDataToPebble(applicationContext, PEBBLE_APP_UUID, dict)
-            statusText.text = "Reset inviato. Riscaricamento..."
+            statusText.text = "Resetting..."
         }
     }
 
-    private fun loadLocalData() {
+    private fun initFromPrefs() {
         val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        lastSavedTsEpoch = prefs.getLong("last_ts_epoch", 0L)
         dailySteps.clear()
         dailySteps.putAll(parseMap(prefs.getString("steps_history_map", "") ?: ""))
         dailySleep.clear()
         dailySleep.putAll(parseMap(prefs.getString("sleep_history_map", "") ?: ""))
         dailyDeepSleep.clear()
         dailyDeepSleep.putAll(parseMap(prefs.getString("deep_sleep_history_map", "") ?: ""))
+    }
 
-        stepChart.setData(dailySteps.values.toList(), dailySteps.keys.toList())
-        sleepChart.setData(dailySleep.values.toList(), dailySleep.keys.toList(), dailyDeepSleep.values.toList())
+    private fun updateCharts() {
+        val sortedSteps = dailySteps.toSortedMap()
+        val sortedSleep = dailySleep.toSortedMap()
+        val sortedDeep = dailyDeepSleep.toSortedMap()
 
-        val ts = prefs.getString("last_ts", "")
-        if (!ts.isNullOrEmpty()) statusText.text = "Ultimo Sync: $ts"
+        stepChart.setData(sortedSteps.values.toList(), sortedSteps.keys.toList())
+        sleepChart.setData(sortedSleep.values.toList(), sortedSleep.keys.toList(), sortedDeep.values.toList())
     }
 
     private fun processMinuteData(tsEpoch: Long, tsStr: String, steps: Int, sleepVal: Int) {
         if (tsEpoch <= lastSavedTsEpoch) return
-
         val dateKey = if (tsStr.length >= 10) tsStr.substring(0, 10) else "unknown"
 
-        dailySteps[dateKey] = (dailySteps[dateKey] ?: 0) + steps
-        if (sleepVal > 0) {
-            dailySleep[dateKey] = (dailySleep[dateKey] ?: 0) + 1
-            if (sleepVal == 2) {
-                dailyDeepSleep[dateKey] = (dailyDeepSleep[dateKey] ?: 0) + 1
+        // NON sommiamo se abbiamo già ricevuto il totale ufficiale per questo giorno in questa sessione
+        if (!authoritativeDays.contains(dateKey)) {
+            dailySteps[dateKey] = (dailySteps[dateKey] ?: 0) + steps
+            if (sleepVal > 0) {
+                dailySleep[dateKey] = (dailySleep[dateKey] ?: 0) + 1
+                if (sleepVal == 2) dailyDeepSleep[dateKey] = (dailyDeepSleep[dateKey] ?: 0) + 1
             }
         }
         
         lastSavedTsEpoch = tsEpoch
         minutesSyncedInSession++
-        
-        if (minutesSyncedInSession % 50 == 0) {
-            saveAllDataToPrefs(tsStr)
-        }
+        if (minutesSyncedInSession % 100 == 0) saveAllDataToPrefs(tsStr)
     }
 
     private fun saveAllDataToPrefs(finalTsStr: String) {
@@ -152,15 +151,24 @@ class MainActivity : AppCompatActivity() {
                 if (parts.size == 2) map[parts[0]] = parts[1].toIntOrNull() ?: 0
             }
         }
-        return map.toSortedMap()
+        return map
     }
 
     private fun formatMap(map: Map<String, Int>): String {
-        return map.keys.sorted().takeLast(14).joinToString(",") { "$it:${map[it]}" }
+        val sortedKeys = map.keys.sorted()
+        val lastKeys = if (sortedKeys.size > 30) sortedKeys.takeLast(30) else sortedKeys
+        val result = StringBuilder()
+        for (i in lastKeys.indices) {
+            val key = lastKeys[i]
+            result.append(key).append(":").append(map[key])
+            if (i < lastKeys.size - 1) result.append(",")
+        }
+        return result.toString()
     }
 
     private fun sendReadySignal() {
         if (PebbleKit.isWatchConnected(applicationContext)) {
+            authoritativeDays.clear() // Reset per la nuova sessione
             PebbleKit.startAppOnPebble(applicationContext, PEBBLE_APP_UUID)
             val dict = PebbleDictionary()
             dict.addUint32(KEY_LAST_SENT, lastSavedTsEpoch.toInt())
@@ -184,29 +192,46 @@ class MainActivity : AppCompatActivity() {
             override fun receiveData(context: Context, transactionId: Int, data: PebbleDictionary) {
                 PebbleKit.sendAckToPebble(applicationContext, transactionId)
 
+                // I Totali (authoritative)
+                data.getString(KEY_DAY_DATE)?.let { date ->
+                    val steps = data.getInteger(KEY_DAY_STEPS)?.toInt() ?: 0
+                    val sleep = data.getInteger(KEY_DAY_SLEEP)?.toInt() ?: 0
+                    val deep = data.getInteger(KEY_DAY_DEEP)?.toInt() ?: 0
+                    
+                    authoritativeDays.add(date)
+                    dailySteps[date] = steps
+                    dailySleep[date] = sleep
+                    dailyDeepSleep[date] = deep
+                    
+                    runOnUiThread { 
+                        statusText.text = "Dato: $date"
+                        updateCharts() 
+                    }
+                    return
+                }
+
                 data.getInteger(KEY_UPLOAD_START)?.let { 
                     minutesSyncedInSession = 0
-                    return
+                    return 
                 }
 
                 if (data.getInteger(KEY_UPLOAD_DONE) != null) {
                     val lastKey = data.getInteger(KEY_UPLOAD_DONE)?.toInt() ?: 0
-                    saveAllDataToPrefs(statusText.text.toString().replace("Sync: ", ""))
+                    saveAllDataToPrefs(statusText.text.toString().replace("Dato: ", ""))
                     val ackDict = PebbleDictionary()
                     ackDict.addUint32(KEY_UPLOAD_DONE, lastKey)
                     PebbleKit.sendDataToPebble(applicationContext, PEBBLE_APP_UUID, ackDict)
-                    runOnUiThread { loadLocalData() }
+                    runOnUiThread { updateCharts() }
                     return
                 }
 
                 val minuteKey = data.getInteger(KEY_DATA_KEY)
                 val rawLine = data.getString(KEY_DATA_LINE)
-
                 if (minuteKey != null && rawLine != null) {
                     val parts = rawLine.split(",")
                     if (parts.size >= 4) {
                         processMinuteData(minuteKey * 60L, parts[0].trim(), parts[1].trim().toIntOrNull() ?: 0, parts[2].trim().toIntOrNull() ?: 0)
-                        runOnUiThread { statusText.text = "Sync: ${parts[0].trim()}" }
+                        runOnUiThread { statusText.text = "Sync: ${parts[0].trim().takeLast(8)}" }
                     }
                 }
             }
